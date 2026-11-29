@@ -1,0 +1,17 @@
+SET
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+VACUUM
+--- Index sizes (summed across partitions) ---
+       parent_index       |  size  |  bytes   
+--------------------------+--------+----------
+ te_task_date_cov_idx     | 71 MB  | 74702848
+ te_billable_date_cov_idx | 54 MB  | 57032704
+ te_member_idx            | 11 MB  | 11141120
+ te_work_date_btree       | 10 MB  | 10772480
+ te_work_date_brin        | 360 kB |   368640
+(5 rows)
+

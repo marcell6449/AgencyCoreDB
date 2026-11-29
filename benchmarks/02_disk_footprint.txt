@@ -1,0 +1,71 @@
+SET
+ setseed 
+---------
+ 
+(1 rows)
+
+TRUNCATE TABLE
+INSERT 0 500
+INSERT 0 150
+INSERT 0 2500
+INSERT 0 25000
+INSERT 0 1500000
+VACUUM
+--- Size per table (heap / indexes / toast+fsm+vm / total) ---
+      table_name      | est_rows |  heap   |  indexes   | toast_fsm_vm |  total  
+----------------------+----------+---------+------------+--------------+---------
+ time_entries_2026_05 |   127964 | 12 MB   | 3960 kB    | 40 kB        | 15 MB
+ time_entries_2026_07 |   127699 | 12 MB   | 3952 kB    | 40 kB        | 15 MB
+ time_entries_2026_01 |   127557 | 11 MB   | 3944 kB    | 40 kB        | 15 MB
+ time_entries_2026_10 |   127436 | 11 MB   | 3944 kB    | 40 kB        | 15 MB
+ time_entries_2026_08 |   127238 | 11 MB   | 3936 kB    | 40 kB        | 15 MB
+ time_entries_2026_03 |   127291 | 11 MB   | 3936 kB    | 40 kB        | 15 MB
+ time_entries_2025_12 |   127032 | 11 MB   | 3928 kB    | 40 kB        | 15 MB
+ time_entries_2026_06 |   123281 | 11 MB   | 3816 kB    | 40 kB        | 15 MB
+ time_entries_2026_09 |   123351 | 11 MB   | 3816 kB    | 40 kB        | 15 MB
+ time_entries_2026_04 |   122624 | 11 MB   | 3792 kB    | 40 kB        | 15 MB
+ time_entries_2026_11 |   119071 | 11 MB   | 3688 kB    | 40 kB        | 14 MB
+ time_entries_2026_02 |   115405 | 10 MB   | 3576 kB    | 40 kB        | 14 MB
+ tasks                |    25000 | 1872 kB | 864 kB     | 32 kB        | 2768 kB
+ time_entries_2025_11 |     4051 | 376 kB  | 144 kB     | 40 kB        | 560 kB
+ projects             |     2500 | 208 kB  | 128 kB     | 32 kB        | 368 kB
+ clients              |      500 | 48 kB   | 64 kB      | 32 kB        | 144 kB
+ team_members         |      150 | 16 kB   | 32 kB      | 32 kB        | 80 kB
+ invoices             |        0 | 0 bytes | 16 kB      | 0 bytes      | 16 kB
+ time_entries_2026_12 |        0 | 0 bytes | 8192 bytes | 8192 bytes   | 16 kB
+ time_entries_default |        0 | 0 bytes | 8192 bytes | 8192 bytes   | 16 kB
+(20 rows)
+
+--- Partitioned table total (sum of all partitions) ---
+ partitions |  heap  | indexes | total  
+------------+--------+---------+--------
+         15 | 135 MB | 45 MB   | 181 MB
+(1 rows)
+
+--- Live/dead tuples per partition (pg_stat_user_tables) ---
+       relname        | n_live_tup | n_dead_tup |         last_analyze          | last_autoanalyze 
+----------------------+------------+------------+-------------------------------+------------------
+ time_entries         |          0 |          0 | 2026-11-29 02:29:27.834257-06 | 
+ time_entries_2025_11 |       4051 |          0 | 2026-11-29 02:29:27.8928-06   | 
+ time_entries_2025_12 |     127032 |          0 | 2026-11-29 02:29:28.307561-06 | 
+ time_entries_2026_01 |     127557 |          0 | 2026-11-29 02:29:28.493198-06 | 
+ time_entries_2026_02 |     115405 |          0 | 2026-11-29 02:29:28.640633-06 | 
+ time_entries_2026_03 |     127291 |          0 | 2026-11-29 02:29:28.769073-06 | 
+ time_entries_2026_04 |     122624 |          0 | 2026-11-29 02:29:28.898789-06 | 
+ time_entries_2026_05 |     127964 |          0 | 2026-11-29 02:29:29.332313-06 | 
+ time_entries_2026_06 |     123281 |          0 | 2026-11-29 02:29:29.461496-06 | 
+ time_entries_2026_07 |     127699 |          0 | 2026-11-29 02:29:29.592373-06 | 
+ time_entries_2026_08 |     127238 |          0 | 2026-11-29 02:29:29.834825-06 | 
+ time_entries_2026_09 |     123351 |          0 | 2026-11-29 02:29:30.075209-06 | 
+ time_entries_2026_10 |     127436 |          0 | 2026-11-29 02:29:30.356349-06 | 
+ time_entries_2026_11 |     119071 |          0 | 2026-11-29 02:29:30.576548-06 | 
+ time_entries_2026_12 |          0 |          0 | 2026-11-29 02:29:30.58158-06  | 
+ time_entries_default |          0 |          0 | 2026-11-29 02:29:30.584673-06 | 
+(16 rows)
+
+--- Average tuple size on disk ---
+ avg_tuple_bytes_with_header | heap_bytes_per_row_incl_page_overhead 
+-----------------------------+---------------------------------------
+                        88.4 |                                  94.4
+(1 rows)
+

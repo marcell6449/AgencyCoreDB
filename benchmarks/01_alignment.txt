@@ -1,0 +1,21 @@
+SET
+psql:sql/01b_alignment_proof.sql:3: NOTICE:  table "naive_entries" does not exist, skipping
+psql:sql/01b_alignment_proof.sql:3: NOTICE:  table "aligned_entries" does not exist, skipping
+DROP TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1500000
+INSERT 0 1500000
+VACUUM
+ layout  | avg_row_bytes |  heap  
+---------+---------------+--------
+ aligned |          94.0 | 143 MB
+ naive   |         111.2 | 167 MB
+(2 rows)
+
+ bytes_saved | pct_saved 
+-------------+-----------
+    24592384 |      14.1
+(1 rows)
+
+DROP TABLE

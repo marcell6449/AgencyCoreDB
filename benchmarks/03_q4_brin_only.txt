@@ -1,0 +1,67 @@
+SET
+SET
+BEGIN
+DROP INDEX
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Aggregate (actual time=7.977..7.978 rows=1.00 loops=1)
+   Buffers: shared hit=370 read=5
+   ->  Append (actual time=0.923..6.287 rows=28642.00 loops=1)
+         Buffers: shared hit=370 read=5
+         Subplans Removed: 13
+         ->  Bitmap Heap Scan on time_entries_2026_09 time_entries_1 (actual time=0.922..1.564 rows=4163.00 loops=1)
+               Recheck Cond: ((work_date >= (CURRENT_DATE - 60)) AND (work_date <= (CURRENT_DATE - 54)))
+               Rows Removed by Index Recheck: 2474
+               Heap Blocks: lossy=77
+               Buffers: shared hit=82 read=3
+               ->  Bitmap Index Scan on time_entries_2026_09_work_date_idx1 (actual time=0.248..0.248 rows=770.00 loops=1)
+                     Index Cond: ((work_date >= (CURRENT_DATE - 60)) AND (work_date <= (CURRENT_DATE - 54)))
+                     Index Searches: 1
+                     Buffers: shared hit=5 read=3
+         ->  Bitmap Heap Scan on time_entries_2026_10 time_entries_2 (actual time=0.084..3.578 rows=24479.00 loops=1)
+               Recheck Cond: ((work_date >= (CURRENT_DATE - 60)) AND (work_date <= (CURRENT_DATE - 54)))
+               Rows Removed by Index Recheck: 499
+               Heap Blocks: lossy=288
+               Buffers: shared hit=288 read=2
+               ->  Bitmap Index Scan on time_entries_2026_10_work_date_idx1 (actual time=0.072..0.072 rows=2880.00 loops=1)
+                     Index Cond: ((work_date >= (CURRENT_DATE - 60)) AND (work_date <= (CURRENT_DATE - 54)))
+                     Index Searches: 1
+                     Buffers: shared read=2
+ Planning:
+   Buffers: shared hit=1892 read=60
+ Planning Time: 42.094 ms
+ Execution Time: 8.054 ms
+(27 rows)
+
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Aggregate (actual time=7.402..7.403 rows=1.00 loops=1)
+   Buffers: shared hit=369
+   ->  Append (actual time=0.178..5.412 rows=28642.00 loops=1)
+         Buffers: shared hit=369
+         Subplans Removed: 13
+         ->  Bitmap Heap Scan on time_entries_2026_09 time_entries_1 (actual time=0.178..0.640 rows=4163.00 loops=1)
+               Recheck Cond: ((work_date >= (CURRENT_DATE - 60)) AND (work_date <= (CURRENT_DATE - 54)))
+               Rows Removed by Index Recheck: 2474
+               Heap Blocks: lossy=77
+               Buffers: shared hit=79
+               ->  Bitmap Index Scan on time_entries_2026_09_work_date_idx1 (actual time=0.017..0.017 rows=770.00 loops=1)
+                     Index Cond: ((work_date >= (CURRENT_DATE - 60)) AND (work_date <= (CURRENT_DATE - 54)))
+                     Index Searches: 1
+                     Buffers: shared hit=2
+         ->  Bitmap Heap Scan on time_entries_2026_10 time_entries_2 (actual time=0.019..3.664 rows=24479.00 loops=1)
+               Recheck Cond: ((work_date >= (CURRENT_DATE - 60)) AND (work_date <= (CURRENT_DATE - 54)))
+               Rows Removed by Index Recheck: 499
+               Heap Blocks: lossy=288
+               Buffers: shared hit=290
+               ->  Bitmap Index Scan on time_entries_2026_10_work_date_idx1 (actual time=0.014..0.015 rows=2880.00 loops=1)
+                     Index Cond: ((work_date >= (CURRENT_DATE - 60)) AND (work_date <= (CURRENT_DATE - 54)))
+                     Index Searches: 1
+                     Buffers: shared hit=2
+ Planning:
+   Buffers: shared hit=23
+ Planning Time: 0.838 ms
+ Execution Time: 7.436 ms
+(27 rows)
+
+ROLLBACK
