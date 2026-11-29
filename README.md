@@ -1,207 +1,146 @@
-# AgencyCoreDB — High-Performance PostgreSQL Backend for Agencies
+# AgencyCoreDB
 
-**Billable-hours tracking, project profitability and race-condition-free invoicing, tuned to the storage layer.**
+**A production-minded PostgreSQL core for agencies and B2B SaaS: accurate billing, fast reports, and month-end invoicing that is safe to run from many workers at once. Pure SQL, no extensions.**
 
-1.5 million time entries · monthly declarative partitioning · covering/partial/BRIN indexes · MVCC-aware billing · every number below was **measured** with `EXPLAIN (ANALYZE, BUFFERS)` and can be reproduced with one script.
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%2B%20(tested%20on%2019)-336791?logo=postgresql&logoColor=white)
+![Pure SQL](https://img.shields.io/badge/pure-SQL%20%2F%20PLpgSQL-lightgrey)
 
-| Result | Before | After | Gain |
-|---|---:|---:|---:|
-| Profitability dashboard (Q1) | 633 ms | **8.4 ms** | **75× faster** |
-| Client utilization report (Q2) | 154 ms | **3.3 ms** | **47× faster** |
-| Budget-overrun alerts (Q3) | 882 ms | **12.3 ms** | **72× faster** |
-| Heap size from column ordering alone | 167 MB | **143 MB** | **−14.1 %** |
-| Date index size (B-Tree vs BRIN) | 10.3 MB | **0.36 MB** | **29× smaller** |
-| Duplicate invoices under concurrent billing | possible | **0** | guaranteed by 3 layers |
+## What this demonstrates
 
----
+**Business outcomes**
 
-## Who this is for
+- **No double billing.** Run month-end invoicing from several workers in parallel. Each client is invoiced exactly once.
+- **Frozen books.** Once a billing period is closing or closed, the database itself rejects new or changed time entries. No application bug can rewrite history.
+- **Money you can trust.** All amounts are integer cents with CHECK constraints. No float rounding drift, and no billing below cost.
+- **Reports that stay fast as data grows.** Time tracking is partitioned by month, and each heavy report has an index designed for it.
+- **Lower storage and cache cost.** Column order is tuned to avoid padding waste on the largest table.
 
-Agencies, consultancies and SaaS teams whose PostgreSQL database was fast with 10k rows and now drags at millions: slow dashboards, a database server that keeps getting bigger, invoices billed twice. This repository is a complete, working case study of how I diagnose and fix that.
+**Technique**
+
+- Declarative RANGE partitioning (monthly) with a DEFAULT partition
+- Column alignment ("column tetris") with a measured side-by-side demo
+- Partial, covering (`INCLUDE`) and BRIN indexes compared with B-Tree
+- Guard trigger plus `FOR SHARE` / `FOR NO KEY UPDATE` lock interplay
+- `FOR UPDATE SKIP LOCKED` work queue, MVCC (`xmin` / `xmax`), re-check under lock, UNIQUE backstop
+- Deterministic, set-based seed data via `generate_series`
 
 ## Architecture
+
+Schema `agency`, third normal form. `time_entries` is the large, partitioned fact table.
 
 ```mermaid
 erDiagram
     clients ||--o{ projects : owns
-    clients ||--o{ invoices : receives
+    clients ||--o{ invoices : "billed via"
     projects ||--o{ tasks : contains
-    tasks ||--o{ time_entries : logs
-    team_members ||--o{ time_entries : works
-    invoices |o--o{ time_entries : bills
+    tasks ||--o{ time_entries : "logged on"
+    team_members ||--o{ time_entries : logs
+    invoices ||--o{ time_entries : "stamps invoice_id"
+    billing_periods ||--o{ invoices : "period_start"
 
-    clients { bigint client_id PK
-              timestamptz created_at
-              boolean is_active
-              varchar name
-              varchar billing_email }
-    team_members { bigint member_id PK
-              numeric hourly_rate "charged to client"
-              numeric hourly_cost "paid by agency" }
-    projects { bigint project_id PK
-              bigint client_id FK
-              date start_date
-              boolean is_billable
-              numeric budget "CHECK > 0 if billable" }
-    tasks { bigint task_id PK
-              bigint project_id FK
-              boolean is_billable }
-    invoices { bigint invoice_id PK
-              bigint client_id FK
-              date period_start "UNIQUE with client_id"
-              numeric total_amount }
-    time_entries { bigint entry_id PK
-              date work_date PK "partition key"
-              bigint task_id FK
-              bigint member_id FK
-              bigint invoice_id FK
-              entry_status status
-              boolean is_billable
-              numeric hours "0 < h <= 24, 0.25 steps" }
+    clients {
+        int client_id PK
+        text legal_name UK
+    }
+    team_members {
+        int member_id PK
+        int bill_rate_cents
+        int cost_rate_cents
+    }
+    projects {
+        int project_id PK
+        bigint budget_cents
+    }
+    tasks {
+        int task_id PK
+        int estimated_minutes
+    }
+    billing_periods {
+        date period_start PK
+        smallint status
+    }
+    invoices {
+        bigint invoice_id PK
+        bigint total_cents
+        date period_start
+    }
+    time_entries {
+        bigint entry_id PK
+        date work_date PK
+        smallint minutes
+        bigint invoice_id
+    }
 ```
 
-* **3NF**: a time entry references its task only; the project and client are derived, never duplicated.
-* **Money is `NUMERIC`**, never `float`. `CHECK` constraints reject negative hours, zero-budget billable projects and "billed" entries without an invoice.
-* **`time_entries` is partitioned by month** (`PARTITION BY RANGE (work_date)`): 12 past months, 1 ahead, plus a `DEFAULT` partition. Quarter reports read 3 partitions, not 15 (`Subplans Removed: 9` in the plans), and data retention becomes an instant `DETACH PARTITION` instead of a multi-million-row `DELETE` that bloats the table.
+Notes: `billing_periods.status` is 0 open, 1 closing, 2 closed. `time_entries` is guarded by period through a trigger (by month of `work_date`), not a foreign key. `invoices` is unique per `(client_id, period_start)`.
 
-## 1 · Physical design: column alignment
+Seed volume: **500 clients, 150 team members, 2,500 projects, 25,000 tasks, 520,000 time entries**, all generated with `generate_series` and a fixed `setseed`, so every run is identical.
 
-PostgreSQL pads every fixed-width column to its alignment boundary (8 bytes for `bigint`/`timestamptz`, 4 for `date`/`enum`). Interleaving 1-, 4- and 8-byte columns, as most ORMs do, wastes bytes in every single row. Columns are ordered `8B → 4B → 1B → variable-length` (`NUMERIC` is variable-length, so it goes at the end with `text`).
+## Storage advantages
 
-Same 1.5M rows, same columns, only the order changed ([`sql/01b_alignment_proof.sql`](sql/01b_alignment_proof.sql)):
+- **Column alignment.** Columns are declared widest to narrowest (`bigint`/`timestamptz`, then `integer`/`date`, `smallint`, `boolean`, `text` last). PostgreSQL pads each column to its type alignment, so a careless order wastes bytes on every row. `02_seed_volume.sql` builds a misaligned and an aligned copy of the same data and prints the heap size difference.
+- **Integer cents.** `bigint` / `integer` are fixed-width, exact and fast. `numeric` is variable-length and slower. CHECK constraints bound every amount, and `total = subtotal + tax` is enforced.
+- **Monthly partitioning.** Reports prune to the months they touch. Retention is a cheap `DETACH` / `DROP` of one month. Indexes and VACUUM work are per partition.
+- **BRIN vs B-Tree.** `work_date` correlates with physical row order in append-only time tracking, which is the ideal BRIN case. `03_tuning_indexes.sql` builds both, compares sizes and plans, then keeps BRIN.
+- **Targeted indexes.** A partial index (`WHERE is_billable`) for profitability reports, and a covering index (`INCLUDE (minutes, is_billable)`) for utilization reports that can use an index-only scan.
 
-| Layout | Avg row | Heap size |
-|---|---:|---:|
-| Naive (ORM-style order) | 111.2 B | 167 MB |
-| **Aligned** | **94.0 B** | **143 MB** |
-| Saved | **17.2 B/row** | **24.6 MB (14.1 %)** |
+## Concurrency-safe billing
 
-That is 14 % less RAM for the same rows in cache, 14 % less I/O and 14 % smaller backups, at no cost.
+`CALL agency.bill_month('2026-09-01')` can be started from any number of sessions at once.
 
-## 2 · Stress data
+1. **Freeze.** The period moves from open to closing. The guard trigger takes `FOR SHARE` on the period row, so in-flight inserts finish first and later writes are rejected.
+2. **Drain a queue.** Each worker picks the next un-invoiced client with `FOR UPDATE ... SKIP LOCKED`. A row lock is recorded in the tuple's `xmax`, so other workers skip that client instead of waiting. Each client is one transaction, committed before the next.
+3. **Re-check under lock.** After acquiring the lock, the worker checks again with a fresh snapshot (READ COMMITTED subtlety). `UNIQUE (client_id, period_start)` is the final backstop.
+4. **Exact totals.** Entries are stamped and summed in one `UPDATE ... RETURNING`, so the invoice total matches exactly what was marked as billed.
+5. **Close.** The last worker to finish marks the period closed, only if nothing billable is left.
 
-[`sql/02_seed_1m_rows.sql`](sql/02_seed_1m_rows.sql) uses pure SQL (`generate_series` + `LATERAL`, no external tools), is deterministic (`setseed`), and loads in ~30 s:
+The script ends with checks: no duplicate invoices, no unbilled entries left, a rejected write into the closed month, and an `xmin` / `xmax` view of the touched rows.
 
-| Entity | Rows |
-|---|---:|
-| clients | 500 |
-| team_members | 150 |
-| projects | 2,500 |
-| tasks | 25,000 |
-| **time_entries** | **1,500,000** across 13 monthly partitions |
+## Quick start
 
-Footprint: 135 MB of heap plus 45 MB of PK indexes, 181 MB in total. The average tuple is 88.4 bytes including the 24-byte header (see [`benchmarks/02_disk_footprint.txt`](benchmarks/02_disk_footprint.txt)).
-
-## 3 · Query tuning: before vs after
-
-Conditions: PostgreSQL 19, **single core** (`max_parallel_workers_per_gather = 0`), default `work_mem = 4MB`, warm cache, JIT off. Raw plans are in [`benchmarks/`](benchmarks).
-
-| Query | Baseline (PK only) | + Indexes | + Rollup / work_mem | Buffers before → after |
-|---|---:|---:|---:|---:|
-| **Q1** Project profitability, last closed quarter | 633.1 ms | 362.9 ms | **8.4 ms** | 4,627 → **92** |
-| **Q2** Member utilization for one client, 6 months | 154.1 ms | **3.3 ms** | — | 8,695 → **988** |
-| **Q3** Real-time budget-overrun detection | 881.7 ms *(spills 3.5 MB to disk)* | 909.0 ms | **12.3 ms** | 17,553 → **299** |
-| **Q4** One-week date range | 23.1 ms | 6.4 ms (B-Tree) / 7.5 ms (BRIN) | — | 2,890 → 362 |
-
-### What the plans showed, and what fixed each query
-
-**Q2: composite + covering index → Index Only Scan.**
-The baseline ran a `Seq Scan` over 6 partitions (≈745k rows) to keep about 1,500. The fix is `(task_id, work_date) INCLUDE (member_id, hours, is_billable)`: a nested loop probes about 50 tasks and gets everything from the index leaf pages, with `Heap Fetches: 0`. The result is 47× faster.
-
-**Q1 / Q3: the indexes were not the answer, and the plan proved it.**
-After indexing, Q1 got an `Index Only Scan` on the partial covering index `(work_date) INCLUDE (task_id, member_id, hours) WHERE is_billable`, but only dropped from 633 to 363 ms. Q3 did not improve at all. `EXPLAIN ANALYZE` showed why: reading the rows took only about 73 ms of Q1's 363 ms. The rest went to hash joins and the `HashAggregate` doing `NUMERIC` math over 285k–1.1M rows. That is CPU-bound, not I/O-bound.
-
-* Raising `work_mem` to 32 MB **for a `reporting` role only** removed the disk spill (`Batches: 5, Disk Usage: 3488kB` → `Batches: 1`) but changed nothing in latency. The spill was a symptom, not the cause. `work_mem` is never raised globally, because it applies per sort/hash node per connection, so a global increase risks running out of memory.
-* **The real fix is a monthly rollup** (`mv_project_monthly_burn`, 31,749 rows, 5 MB) that turns 1.1M rows into about 30k. Closed months are immutable after billing, so the rollup is refreshed with `REFRESH MATERIALIZED VIEW CONCURRENTLY` (enabled by its unique index), which never blocks readers. Q1 goes from 633 to **8.4 ms** and Q3 from 882 to **12.3 ms**.
-
-**Q4: BRIN vs B-Tree.** Rows arrive in date order, so `work_date` has a physical correlation of 1.0:
-
-| Index on `work_date` | Size (13 partitions) | Q4 latency |
-|---|---:|---:|
-| B-Tree | 10.3 MB | 6.4 ms |
-| **BRIN** (`pages_per_range = 32`) | **0.36 MB** | 7.5 ms |
-
-BRIN gives near-identical latency at **1/29th of the size**. For an append-only fact table it is the right default for date filters, and it frees RAM for the indexes that actually need it.
-
-Full index inventory ([`benchmarks/03_index_sizes.txt`](benchmarks/03_index_sizes.txt)): task covering index 71 MB, billable partial covering index 54 MB, member FK index 11 MB.
-
-## 4 · Concurrency: no invoice is ever billed twice
-
-[`sql/04_concurrency_billing.sql`](sql/04_concurrency_billing.sql) provides `bill_client_month(client_id, month)`, which marks a client's approved hours as `billed` and creates the invoice atomically. It has three layers of defence:
-
-1. **Pessimistic lock**: `SELECT … FOR UPDATE` on the client row serializes billing per client. Other clients are unaffected.
-2. **Row locks** on the exact time entries being invoiced, so nobody can edit them mid-invoice.
-3. **`UNIQUE (client_id, period_start)`** on invoices, so even code that bypasses the function cannot double-bill.
-
-### Measured race ([`benchmarks/04_concurrency_demo.txt`](benchmarks/04_concurrency_demo.txt))
-
-Two admins click **Bill** on the same client 0.5 s apart:
-
-```
-admin A  11:22:27.429  bill_client_month(42) → invoice 2   (holds lock, commits 11:22:29.604)
-admin B  11:22:27.943  bill_client_month(42) … waits 1.66 s on the row lock …
-         ERROR: client 42 already billed for 2026-10
-Result:  1 invoice · 179 entries billed · 0 duplicates
-```
-
-### MVCC under the hood
-
-`UPDATE` never overwrites a row in place. It writes a **new tuple version** (new `ctid`, `xmin` = the billing transaction) and stamps the old version's `xmax`:
-
-```
-before:  ctid (17,44)    xmin 770   status approved
-after:   ctid (1470,52)  xmin 903   status billed   invoice 1
-dead tuples in partition 2026_10: 0 → 176 → VACUUM → 0
-```
-
-Only the October partition accumulates dead tuples, and `VACUUM` cleans 1 partition instead of a 1.5M-row table. That is another benefit of partitioning.
-
-### Optimistic alternative: REPEATABLE READ
-
-Without explicit locks, two `REPEATABLE READ` transactions that update the same entry leave the second one with
-`ERROR: could not serialize access due to concurrent update`, and the application retries it. This is a good fit for low-contention edits. Billing uses pessimistic locks because a retry storm at month-end is worse than a short wait.
-
-### Month-end batch at scale: `FOR UPDATE SKIP LOCKED`
-
-`CALL bill_month_worker(month)` started from 4 connections at once: each worker takes the next client nobody else holds, without ever waiting.
-
-```
-worker 1: 121 clients · worker 2: 118 · worker 3: 121 · worker 4: 119
-479 invoices issued · clients with 2 invoices: 0
-```
-
-## How this design cuts server costs
-
-Derived from the measurements above, not marketing estimates:
-
-* **Throughput per core**: the profitability dashboard went from about 1.6 to about 120 executions per second per core (75×). The same dashboard traffic needs about 1/75th of the CPU time.
-* **Smaller RAM bill**: 14 % less heap from alignment, plus a 0.36 MB BRIN instead of a 10 MB B-Tree, keeps the hot working set in `shared_buffers` on a smaller instance.
-* **Fewer page reads**: Q2 touches 988 buffers instead of 8,695, and Q1 touches 92 instead of 4,627. On cloud storage billed per IOPS (Aurora, Azure, provisioned EBS) that is a direct cost reduction.
-* **Zero-cost retention**: dropping a year of history means `DETACH PARTITION` (milliseconds, no bloat, no `VACUUM FULL` downtime).
-* **No revenue leakage**: double billing and lost billable hours are prevented by the database itself, not by hoping the frontend disables a button.
-
-## Run it yourself
+**Requirements:** PostgreSQL 17 or newer (tested on 19), `psql`, and a scratch database. The scripts run `DROP SCHEMA agency CASCADE`, so never point them at a database with data you care about.
 
 ```bash
-createdb agencycore
-psql -d agencycore -f sql/01_schema_partitioned.sql
-psql -d agencycore -f sql/02_seed_1m_rows.sql         # ~30 s, prints disk metrics
-psql -d agencycore -f sql/01b_alignment_proof.sql     # padding savings
-psql -d agencycore -f sql/04_concurrency_billing.sql
-./run_benchmarks.sh          # before/after plans -> benchmarks/
-./run_concurrency_demo.sh    # race, MVCC, SKIP LOCKED demo
+createdb agencycore_demo
+
+for f in 01_schema_partitioned 02_seed_volume 03_tuning_indexes 04_concurrency_billing; do
+  psql -d agencycore_demo -X -v ON_ERROR_STOP=1 -f sql/$f.sql || break
+done
 ```
 
-| File | Purpose |
+To test concurrency, run the `CALL agency.bill_month(...)` line from two or more `psql` sessions at the same time, then run the verification queries at the end of `04_concurrency_billing.sql`.
+
+## Repository layout
+
+| Path | Purpose |
 |---|---|
-| `sql/01_schema_partitioned.sql` | Aligned 3NF schema, constraints, monthly partitions |
-| `sql/01b_alignment_proof.sql` | Measures padding savings |
-| `sql/02_seed_1m_rows.sql` | 1.5M-row deterministic stress data plus catalog size queries |
-| `sql/03_tuning_queries.sql` | Q1–Q4 under `EXPLAIN (ANALYZE, BUFFERS)` |
-| `sql/03b_tuning_indexes.sql` | Partial, covering, composite, B-Tree and BRIN indexes |
-| `sql/03c_tuning_rollup.sql` / `03d_rollup_queries.sql` | Reporting role, `work_mem`, materialized rollup |
-| `sql/04_concurrency_billing.sql` | Race-free billing function and SKIP LOCKED batch worker |
+| `sql/01_schema_partitioned.sql` | Schema, constraints, monthly partitions, period guard trigger |
+| `sql/02_seed_volume.sql` | Deterministic volume seed and column-alignment proof |
+| `sql/03_tuning_indexes.sql` | Partial, covering and BRIN indexes with `EXPLAIN (ANALYZE, BUFFERS)` |
+| `sql/04_concurrency_billing.sql` | `bill_month` procedure and verification queries |
+| `benchmark/RESULTS.md` | Measured results on PostgreSQL 19 (full tables) |
+
+## Benchmark results
+
+Measured on PostgreSQL 19.0 / Windows 11, 520,000 time entries, warm cache, median of 3 runs. Full detail: [`benchmark/RESULTS.md`](benchmark/RESULTS.md).
+
+| Query | Before indexes | After indexes | Speedup | Plan change |
+|---|---|---|---|---|
+| Q1 Project profitability | 0.86 ms | 0.70 ms | 1.2x | Index Scan → Index Only Scan (partial index) |
+| Q2 Member utilization | 2.41 ms | 0.83 ms | 2.9x | Seq Scan → Index Only Scan, 0 heap fetches (covering index) |
+| Q3 Budget burn deviation | 8.16 ms | 5.06 ms | 1.6x | Seq Scan → BRIN Bitmap Heap Scan |
+
+| Storage / correctness | Result |
+|---|---|
+| Column alignment (same 520k rows) | 50 MB → 42 MB heap, **16.5% smaller** |
+| BRIN vs B-Tree on `work_date` | 600 kB vs 3,984 kB (**6.6x smaller**) |
+| `time_entries` total (all partitions) | 68 MB (38 MB heap + 29 MB indexes) |
+| Seed of 520k time entries | 14.9 s |
+| Month close `bill_month` (18,731 entries, 500 invoices) | 1.65 s, single worker |
+| Concurrent close with 2 and 3 workers | 0 duplicate invoices, 0 unbilled entries, totals reconcile to the cent |
+
+The baseline already benefits from partition pruning and foreign-key indexes, so gains on this small, fully cached dataset are modest; they grow with volume and cold cache.
 
 ## Work with me
 
-I take on PostgreSQL performance audits, schema design, query tuning and concurrency fixes. You get the same deliverable as this repo: measured before/after plans, the SQL changes, and a written explanation of what changed and why.
+I design and tune PostgreSQL schemas for agencies and SaaS products: data modeling, slow-query tuning, partitioning, and safe billing or job-queue logic. If your reports are slow or your invoicing must stay correct under load, send me a message on the platform where you found this project.

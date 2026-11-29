@@ -1,126 +1,182 @@
--- =====================================================================
--- AgencyCoreDB · 04_concurrency_billing.sql
--- "Close & bill a client's month" without race conditions.
+-- =============================================================================
+-- AgencyCoreDB :: 04_concurrency_billing.sql
+-- Month-end close & invoicing that is safe to run from N workers at once.
 --
--- THREE LAYERS OF DEFENCE against double billing:
---   1. Pessimistic lock: SELECT ... FOR UPDATE on the client row serialises
---      every billing attempt for that client. Admin B waits for admin A's
---      COMMIT, then re-checks and finds the invoice already exists.
---   2. Row locks on the time entries (FOR UPDATE) so no one can edit or
---      re-approve an entry while it is being invoiced.
---   3. UNIQUE (client_id, period_start) on invoices: even buggy code that
---      skips the function cannot create a second invoice for the period.
+--   CALL agency.bill_month('2026-09-01');            -- one worker
+--   (run the same CALL from several sessions to parallelize; no double billing)
 --
--- For month-end batch runs, bill_month_worker() uses FOR UPDATE SKIP LOCKED
--- so N parallel workers split the clients between them with zero blocking.
--- =====================================================================
-SET search_path = agency, public;
+-- ---------------------------------------------------------------------------
+-- MVCC primer (why this works)
+-- ---------------------------------------------------------------------------
+-- Every heap tuple carries two transaction ids in its header:
+--   xmin : the transaction that INSERTed this row version.
+--   xmax : the transaction that DELETEd/UPDATEd it, OR that merely LOCKED it
+--          (SELECT ... FOR UPDATE writes the locker's xid into xmax with
+--          "lock-only" infomask bits; it creates no new version).
+-- An UPDATE never overwrites in place: it stamps xmax on the old version and
+-- writes a new version whose xmin is the updater. Readers decide visibility by
+-- comparing xmin/xmax with their snapshot, so readers never block writers and
+-- writers never block readers.
+--
+-- Row locks are therefore visible to other writers through xmax:
+--   FOR UPDATE               -> wait until the xmax transaction ends.
+--   FOR UPDATE NOWAIT        -> error immediately.
+--   FOR UPDATE SKIP LOCKED   -> silently skip that row and take the next one.
+-- SKIP LOCKED turns the clients table into a work queue: each worker grabs a
+-- different client, bills it, COMMITs (releasing the lock) and loops.
+--
+-- READ COMMITTED subtlety: a worker's queue SELECT uses a snapshot taken when
+-- the statement starts. Worker B may see client 7 as "not yet invoiced", find
+-- its row unlocked because worker A *just* committed, and lock it. So after
+-- acquiring the lock we RE-CHECK with a fresh statement (new snapshot), and the
+-- UNIQUE (client_id, period_start) constraint is the final backstop.
+--
+-- Closing protocol:
+--   1. period 0=open -> 1=closing  (time-entry trigger now rejects writes; it
+--      takes FOR SHARE on the period row, so in-flight inserts finish first).
+--   2. workers drain the client queue with SKIP LOCKED, one COMMIT per client.
+--   3. each worker, after its own last COMMIT, tries 1 -> 2=closed only if no
+--      unbilled billable entry remains. The last worker to finish closes it.
+-- =============================================================================
 
-CREATE OR REPLACE FUNCTION bill_client_month(p_client_id bigint, p_month date)
-RETURNS bigint
+SET search_path = agency, public;
+SET client_min_messages = notice;
+
+CREATE OR REPLACE PROCEDURE bill_month(
+    p_period    date,
+    p_tax_rate  numeric DEFAULT 0.13,
+    INOUT p_invoices_created integer DEFAULT 0
+)
 LANGUAGE plpgsql
-SET search_path = agency, pg_temp   -- pinned: immune to caller's search_path
 AS $$
 DECLARE
-    v_start      date := date_trunc('month', p_month)::date;
-    v_end        date := (date_trunc('month', p_month) + interval '1 month - 1 day')::date;
+    v_end        date := (p_period + interval '1 month')::date;
+    v_status     smallint;
+    v_client_id  integer;
     v_invoice_id bigint;
-    v_hours      numeric(12,2);
-    v_amount     numeric(14,2);
-    v_rows       bigint;
+    v_subtotal   bigint;
+    v_tax        bigint;
 BEGIN
-    -- Layer 1: serialise per client. Blocks a concurrent caller right here.
-    PERFORM 1 FROM clients WHERE client_id = p_client_id FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'client % does not exist', p_client_id;
+    IF p_period IS DISTINCT FROM date_trunc('month', p_period)::date THEN
+        RAISE EXCEPTION 'p_period must be the first day of a month, got %', p_period;
+    END IF;
+    IF p_tax_rate < 0 OR p_tax_rate > 1 THEN
+        RAISE EXCEPTION 'invalid tax rate %', p_tax_rate;
     END IF;
 
-    -- Re-check AFTER acquiring the lock (READ COMMITTED takes a fresh
-    -- snapshot per statement, so the winner's committed invoice is visible).
-    IF EXISTS (SELECT 1 FROM invoices
-               WHERE client_id = p_client_id AND period_start = v_start) THEN
-        RAISE EXCEPTION 'client % already billed for %', p_client_id, to_char(v_start, 'YYYY-MM')
-              USING ERRCODE = 'unique_violation';
+    -- Step 1: freeze the period (idempotent; concurrent callers just see status 1).
+    UPDATE agency.billing_periods SET status = 1
+     WHERE period_start = p_period AND status = 0;
+
+    SELECT status INTO v_status FROM agency.billing_periods WHERE period_start = p_period;
+    IF v_status IS NULL THEN
+        RAISE EXCEPTION 'unknown billing period %', p_period;
+    ELSIF v_status = 2 THEN
+        RAISE NOTICE 'period % already closed', p_period;
+        RETURN;
     END IF;
+    COMMIT;
 
-    -- Layer 2: lock the exact rows to invoice. Partition pruning on
-    -- work_date touches a single monthly partition.
-    CREATE TEMP TABLE IF NOT EXISTS _to_bill (entry_id bigint, work_date date, amount numeric) ON COMMIT DROP;
-    TRUNCATE _to_bill;
-    INSERT INTO _to_bill
-    SELECT te.entry_id, te.work_date, te.hours * m.hourly_rate
-    FROM time_entries te
-    JOIN tasks        t ON t.task_id    = te.task_id
-    JOIN projects     p ON p.project_id = t.project_id
-    JOIN team_members m ON m.member_id  = te.member_id
-    WHERE p.client_id   = p_client_id
-      AND p.is_billable
-      AND te.is_billable
-      AND te.status     = 'approved'
-      AND te.invoice_id IS NULL
-      AND te.work_date BETWEEN v_start AND v_end
-    FOR UPDATE OF te;
-
-    SELECT count(*), coalesce(sum(te.hours), 0), coalesce(sum(b.amount), 0)
-      INTO v_rows, v_hours, v_amount
-    FROM _to_bill b
-    JOIN time_entries te ON te.entry_id = b.entry_id AND te.work_date = b.work_date;
-
-    IF v_rows = 0 THEN
-        RAISE EXCEPTION 'client % has no approved billable hours in %', p_client_id, to_char(v_start, 'YYYY-MM');
-    END IF;
-
-    -- Layer 3 lives in the UNIQUE constraint hit by this INSERT.
-    INSERT INTO invoices (client_id, period_start, period_end, total_hours, total_amount)
-    VALUES (p_client_id, v_start, v_end, v_hours, v_amount)
-    RETURNING invoice_id INTO v_invoice_id;
-
-    -- MVCC: each UPDATE writes a NEW tuple version (xmin = this xid) and
-    -- stamps the old one with xmax = this xid -> old version = dead tuple
-    -- once we commit, reclaimed later by (auto)VACUUM.
-    UPDATE time_entries te
-       SET status = 'billed', invoice_id = v_invoice_id
-      FROM _to_bill b
-     WHERE te.entry_id = b.entry_id AND te.work_date = b.work_date
-       AND te.work_date BETWEEN v_start AND v_end;
-
-    RETURN v_invoice_id;
-END;
-$$;
-
--- Month-end batch: run this from N connections at once. Each worker grabs
--- the next un-billed client that nobody else holds (SKIP LOCKED), bills
--- it, and moves on. No worker ever waits on another.
-CREATE OR REPLACE PROCEDURE bill_month_worker(p_month date, INOUT p_billed int DEFAULT 0)
-LANGUAGE plpgsql
-AS $$   -- no SET clause here: it would forbid transaction control (COMMIT)
-DECLARE
-    v_client bigint;
-BEGIN
+    -- Step 2: drain the per-client queue.
     LOOP
-        SELECT c.client_id INTO v_client
-        FROM agency.clients c
-        WHERE c.is_active
-          AND NOT EXISTS (SELECT 1 FROM agency.invoices i
-                          WHERE i.client_id = c.client_id
-                            AND i.period_start = date_trunc('month', p_month)::date)
-        ORDER BY c.client_id
-        LIMIT 1
-        FOR UPDATE SKIP LOCKED;
+        SELECT c.client_id INTO v_client_id
+          FROM agency.clients c
+         WHERE NOT EXISTS (SELECT 1 FROM agency.invoices i
+                            WHERE i.client_id = c.client_id AND i.period_start = p_period)
+           AND EXISTS (SELECT 1
+                         FROM agency.projects p
+                         JOIN agency.tasks t         ON t.project_id = p.project_id
+                         JOIN agency.time_entries te ON te.task_id = t.task_id
+                        WHERE p.client_id = c.client_id
+                          AND te.is_billable AND te.invoice_id IS NULL
+                          AND te.work_date >= p_period AND te.work_date < v_end)
+         ORDER BY c.client_id
+         LIMIT 1
+           FOR UPDATE OF c SKIP LOCKED;          -- other workers' clients are skipped, not waited on
+
         EXIT WHEN NOT FOUND;
 
-        BEGIN
-            PERFORM agency.bill_client_month(v_client, p_month);
-            p_billed := p_billed + 1;
-        EXCEPTION WHEN raise_exception THEN
-            -- nothing billable: mark nothing, but don't retry this client forever
-            INSERT INTO agency.invoices (client_id, period_start, period_end, status, total_hours, total_amount)
-            VALUES (v_client, date_trunc('month', p_month)::date,
-                    (date_trunc('month', p_month) + interval '1 month - 1 day')::date, 'void', 0, 0);
-        WHEN unique_violation THEN
-            NULL;  -- another worker committed this client between our snapshot and our lock
-        END;
-        COMMIT;   -- release the client lock, keep transactions short
+        -- Re-check under the lock with a fresh snapshot (see header).
+        IF EXISTS (SELECT 1 FROM agency.invoices
+                    WHERE client_id = v_client_id AND period_start = p_period) THEN
+            COMMIT;
+            CONTINUE;
+        END IF;
+
+        INSERT INTO agency.invoices (client_id, period_start)
+        VALUES (v_client_id, p_period)
+        RETURNING invoice_id INTO v_invoice_id;
+
+        -- Stamp the entries and total exactly what was stamped (no gap between
+        -- "what we summed" and "what we marked as billed").
+        WITH stamped AS (
+            UPDATE agency.time_entries te
+               SET invoice_id = v_invoice_id
+              FROM agency.tasks t
+              JOIN agency.projects p ON p.project_id = t.project_id
+             WHERE te.task_id = t.task_id
+               AND p.client_id = v_client_id
+               AND te.is_billable AND te.invoice_id IS NULL
+               AND te.work_date >= p_period AND te.work_date < v_end
+            RETURNING te.minutes, te.bill_rate_cents
+        )
+        SELECT coalesce(sum(round(minutes::numeric * bill_rate_cents / 60)), 0)::bigint
+          INTO v_subtotal
+          FROM stamped;
+
+        v_tax := round(v_subtotal * p_tax_rate)::bigint;
+
+        UPDATE agency.invoices
+           SET subtotal_cents = v_subtotal,
+               tax_cents      = v_tax,
+               total_cents    = v_subtotal + v_tax
+         WHERE invoice_id = v_invoice_id;
+
+        COMMIT;                                   -- releases the client row lock
+        p_invoices_created := p_invoices_created + 1;
     END LOOP;
+
+    -- Step 3: close if nothing billable is left (the last worker wins).
+    UPDATE agency.billing_periods
+       SET status = 2, closed_at = now()
+     WHERE period_start = p_period AND status = 1
+       AND NOT EXISTS (SELECT 1 FROM agency.time_entries te
+                        WHERE te.is_billable AND te.invoice_id IS NULL
+                          AND te.work_date >= p_period AND te.work_date < v_end);
+    COMMIT;
 END;
 $$;
+
+-- -----------------------------------------------------------------------------
+-- Demo / verification (single worker). For a concurrency test, run this CALL
+-- from 2+ psql sessions simultaneously, then run the checks below.
+-- -----------------------------------------------------------------------------
+CALL bill_month('2026-09-01');
+
+-- 1) Period is closed.
+SELECT period_start, status, closed_at IS NOT NULL AS closed FROM billing_periods
+WHERE period_start = '2026-09-01';
+
+-- 2) No client billed twice, no billable entry left behind, totals reconcile.
+SELECT (SELECT count(*) FROM invoices WHERE period_start = '2026-09-01')             AS invoices,
+       (SELECT count(*) - count(DISTINCT client_id) FROM invoices
+         WHERE period_start = '2026-09-01')                                          AS duplicate_invoices,
+       (SELECT count(*) FROM time_entries
+         WHERE is_billable AND invoice_id IS NULL
+           AND work_date >= '2026-09-01' AND work_date < '2026-10-01')               AS unbilled_left,
+       (SELECT sum(total_cents) FROM invoices WHERE period_start = '2026-09-01') / 100.0 AS invoiced_usd;
+
+-- 3) Writes into the closed month are rejected by the guard trigger.
+DO $$
+BEGIN
+    INSERT INTO agency.time_entries (task_id, member_id, work_date, minutes, bill_rate_cents, cost_rate_cents)
+    VALUES (1, 1, '2026-09-15', 60, 10000, 5000);
+    RAISE EXCEPTION 'guard failed: insert into closed period succeeded';
+EXCEPTION WHEN check_violation THEN
+    RAISE NOTICE 'OK: closed period rejected the write (%)', SQLERRM;
+END $$;
+
+-- 4) MVCC in the open: the stamped rows are new versions whose xmin is the
+--    billing transaction; invoices were inserted then updated (new xmin too).
+SELECT invoice_id, xmin, xmax, ctid, total_cents FROM invoices
+WHERE period_start = '2026-09-01' ORDER BY invoice_id LIMIT 5;
